@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "devflow",
+  "version": "1.0.0",
+  "description": "研发工作流合集：方案评审、盲点自查、任务委派、中文写作润色与浏览器路由。",
+  "keywords": [
+    "plan-review",
+    "delegation",
+    "writing",
+    "browser"
+  ],
+  "skills": "./skills/",
+  "author": {
+    "name": "evolvereix"
+  }
+}

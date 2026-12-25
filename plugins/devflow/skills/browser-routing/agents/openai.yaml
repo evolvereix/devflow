@@ -1,0 +1,6 @@
+interface:
+  display_name: "Browser Routing"
+  short_description: "补充宿主原生指引，说明何时使用用户的默认浏览器、已知工具缺陷和安全规则"
+  default_prompt: "使用 $browser-routing 处理这个需要用户登录态、远程调试或原生浏览器工具失败的任务。使用用户的默认浏览器，用户另有指定时以指定为准。先检查本次会话的工具，留意已知缺陷，遵守浏览器安全规则，不自行开启远程调试。"
+policy:
+  allow_implicit_invocation: true

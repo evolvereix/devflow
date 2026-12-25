@@ -1,0 +1,33 @@
+{
+  "name": "devflow",
+  "version": "1.0.0",
+  "description": "研发工作流合集：方案评审、盲点自查、任务委派、中文写作润色与浏览器路由。",
+  "keywords": [
+    "plan-review",
+    "delegation",
+    "writing",
+    "browser"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "DevFlow",
+    "shortDescription": "研发与工作表达的工作流合集",
+    "longDescription": "把研发中反复出现的工作固化成可复用 skill，涵盖方案评审、盲点自查、任务委派、中文写作润色和浏览器路由。涉及提交或发送外部消息的动作需用户显式确认。",
+    "developerName": "evolvereix",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "用 $plan-review 针对这个任务先调研再产出供评审的实施方案"
+    ],
+    "composerIcon": "./assets/devflow-small.svg",
+    "logo": "./assets/app-icon.png",
+    "brandColor": "#0A84FF"
+  },
+  "author": {
+    "name": "evolvereix"
+  }
+}

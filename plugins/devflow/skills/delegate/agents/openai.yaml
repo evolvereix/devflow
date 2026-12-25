@@ -1,0 +1,6 @@
+interface:
+  display_name: "Delegate"
+  short_description: "本会话切换为编排模式：主 Agent 只拆解、派发、验收，实现类工作交给子代理（小改动除外）"
+  default_prompt: "使用 $delegate 处理我给出的任务：你只做需求澄清、方案拆解、任务分发和结果验收，大范围读代码、写代码、跑完整测试套件、批量修改都派给子代理，位置明确、几行以内的小改动可以自己改，验收以你自己观察到的证据为准。"
+policy:
+  allow_implicit_invocation: false

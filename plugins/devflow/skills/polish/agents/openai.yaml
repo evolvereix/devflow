@@ -1,0 +1,6 @@
+interface:
+  display_name: "Polish"
+  short_description: "润色或起草中文工作表达：结论前置、一句一意、保留边界，默认只给一版可直接使用的推荐稿"
+  default_prompt: "使用 $polish 润色我给出的内容：先提炼核心结论再按场景重组，不增加我没提供的事实，保留边界条件和团队常用英文术语，默认只给一版可直接复制到飞书或文档的推荐稿。"
+policy:
+  allow_implicit_invocation: false

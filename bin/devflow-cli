@@ -1,0 +1,920 @@
+#!/usr/bin/env python3
+"""devflow-cli —— 跨 Agent 工作台运维 CLI（Claude Code / Codex / Antigravity）。
+
+薄入口层：负责 Python 版本校验、模块挂载、三层渐进式 `--help`、`guide` 场景速查、
+`help` 子命令以及 shell 自动补全脚本生成。核心业务逻辑分别收敛在：
+
+- ``lib/sessions/``  — 跨 Agent 会话管理（list / show / resume / purge / gc / set-provider / refresh）
+- ``lib/plugin.py``  — Claude Code / Codex / Antigravity 插件生命周期管理
+- ``lib/skills.py``  — 跨三端个人 skill 盘点与同步，以及仓库内 skill 校验/新建/打包
+- ``lib/doctor.py``  — 一站式跨端工作台健康体检
+- ``lib/selfupdate.py`` — CLI 与已装插件自更新
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import os
+import re
+import sys
+import unicodedata
+from pathlib import Path
+from typing import Iterable
+
+BUNDLED = bool(getattr(__loader__, "archive", None))
+ROOT = Path.cwd() if BUNDLED else Path(__file__).resolve().parents[1]
+LIB_DIR = ROOT / "lib"
+PLUGINS_DIR = ROOT / "plugins"
+MARKETPLACE = ROOT / ".claude-plugin" / "marketplace.json"
+
+MIN_PYTHON = (3, 9)
+
+
+class HelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """叶子命令 -h 的版式：中文 usage 前缀；分组标题与 -h 说明由 _localize_help 改成中文。"""
+
+    def add_usage(self, usage, actions, groups, prefix=None):
+        super().add_usage(usage, actions, groups, prefix="用法：" if prefix is None else prefix)
+
+
+HELP_FORMATTER = HelpFormatter
+
+_INVALID_CHOICE_RE = re.compile(r"argument ([^:]+): invalid choice: '([^']+)' \(choose from (.+)\)$")
+
+
+class DevflowArgumentParser(argparse.ArgumentParser):
+    """生产级参数解析器：拼写纠错（did you mean）+ 精炼错误提示，不倾泻冗长原始 usage。"""
+
+    def error(self, message: str):
+        match = _INVALID_CHOICE_RE.search(message)
+        if match:
+            arg_name, bad, raw_choices = match.group(1), match.group(2), match.group(3)
+            choices = re.findall(r"'([^']+)'", raw_choices)
+            is_subcmd = any(
+                isinstance(a, argparse._SubParsersAction) and a.dest == arg_name
+                for a in self._actions
+            )
+            if is_subcmd:
+                visible = []
+                in_repo = _is_dev_checkout()
+                for name, child, _ in _iter_subparsers(self):
+                    if getattr(child, "hidden_in_help", False):
+                        continue
+                    if getattr(child, "help_group", None) == "maintainer" and not in_repo:
+                        continue
+                    visible.append(name)
+                if visible:
+                    choices = visible
+            suggestions = difflib.get_close_matches(bad, choices, n=3, cutoff=0.5)
+            kind = "command" if is_subcmd else f"value for {arg_name}"
+            hint = f"; did you mean {', '.join(repr(s) for s in suggestions)}?" if suggestions else ""
+            eprint(f"error: unknown {kind} {bad!r}{hint}")
+            if not is_subcmd and choices:
+                eprint(f"valid choices: {', '.join(choices)}")
+            eprint(f"run `{self.prog} --help` for usage")
+            self.exit(2)
+        eprint(f"error: {message}")
+        eprint(f"run `{self.prog} --help` for usage")
+        self.exit(2)
+
+
+class CliError(RuntimeError):
+    pass
+
+
+def eprint(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
+def check_python_version() -> None:
+    if sys.version_info < MIN_PYTHON:
+        raise CliError(
+            f"python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+ required, found "
+            f"{sys.version_info.major}.{sys.version_info.minor}"
+        )
+
+
+def _ensure_lib_path() -> None:
+    if not BUNDLED and str(LIB_DIR) not in sys.path:
+        sys.path.insert(0, str(LIB_DIR))
+
+
+def current_version() -> str:
+    """仓库统一版本号（lib/_version.py），与三份 plugin.json 保持一致。"""
+    _ensure_lib_path()
+    from _version import VERSION
+    return VERSION
+
+
+def _skills_mod():
+    _ensure_lib_path()
+    import skills as skills_mod
+    skills_mod.configure_error(CliError)
+    return skills_mod
+
+
+# --------------------------------------------------------------------------
+# Skill / Repo 命令桥接（保留顶层函数名兼容现有单测与外部引用）
+# --------------------------------------------------------------------------
+
+def command_skill_list(args) -> None:
+    plugins_dir = PLUGINS_DIR if MARKETPLACE.is_file() else None
+    _skills_mod().run_skill_list(plugins_dir, args)
+
+
+def command_skill_sync(args) -> None:
+    _skills_mod().run_skill_sync(args)
+
+
+def command_skill_validate(args) -> None:
+    _skills_mod().run_skill_validate(ROOT, PLUGINS_DIR, MARKETPLACE, args)
+
+
+def command_skill_new(args) -> None:
+    _skills_mod().run_skill_new(ROOT, PLUGINS_DIR, args)
+
+
+def command_skill_pack(args) -> None:
+    _skills_mod().run_skill_pack(ROOT, PLUGINS_DIR, args)
+
+
+# --------------------------------------------------------------------------
+# 帮助排版（三层渐进式披露：根帮助 → 域帮助 → 叶子帮助）
+# --------------------------------------------------------------------------
+
+def _iter_subparsers(parser):
+    """遍历 (名字, 子 parser, 一行帮助)；同一对象多别名只取第一个。"""
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            helps = {ca.dest: ca.help or "" for ca in action._choices_actions}
+            seen = set()
+            for name, child in action.choices.items():
+                if id(child) not in seen:
+                    seen.add(id(child))
+                    yield name, child, helps.get(name, "")
+
+
+def _styler(enabled: bool):
+    if not enabled:
+        return lambda code, text: text
+    return lambda code, text: f"\033[{code}m{text}\033[0m"
+
+
+def _color_enabled() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    for var in ("CLICOLOR_FORCE", "FORCE_COLOR"):
+        val = os.environ.get(var, "").strip()
+        if val and val != "0":
+            return True
+    return sys.stdout.isatty()
+
+
+def _positional_signature(action) -> str:
+    name = (action.metavar or action.dest).upper()
+    if action.nargs in ("+", "*"):
+        name += "..."
+    if action.nargs in ("?", "*"):
+        name = f"[{name}]"
+    return name
+
+
+def _display_width(text: str) -> int:
+    """终端显示宽度：CJK 全角算 2 列。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+
+def _pad(text: str, width: int) -> str:
+    return text + " " * max(width - _display_width(text), 0)
+
+
+def _command_signature(name: str, command_parser) -> str:
+    positionals = " ".join(
+        _positional_signature(a) for a in command_parser._actions if not a.option_strings
+    )
+    return f"{name} {positionals}".rstrip()
+
+
+def _print_scenarios(rows, c, title: str = "我想…") -> None:
+    rows = list(rows)
+    if not rows:
+        return
+    print(c("1", title))
+    width = max(_display_width(scenario) for scenario, _ in rows) + 3
+    for scenario, command in rows:
+        print(f"  {_pad(scenario, width)}devflow-cli {command}")
+    print()
+
+
+def _print_command_lines(children, c, indent: str, *, include_hidden: bool = False) -> None:
+    visible = [
+        (name, child, child_help)
+        for name, child, child_help in children
+        if include_hidden or not getattr(child, "hidden_in_help", False)
+    ]
+    if not visible:
+        return
+    sig_width = max(max(len(_command_signature(name, child)) for name, child, _ in visible), 12) + 3
+    for name, child, child_help in visible:
+        sig = _command_signature(name, child)
+        print(f"{indent}{c('1', sig)}{' ' * (sig_width - len(sig))}{child_help}")
+
+
+def _is_dev_checkout() -> bool:
+    """当前是否在 devflow 开发仓库中运行（install.sh 装在 ~/.devflow/source 的日常副本不算开发态）。"""
+    if not MARKETPLACE.is_file():
+        return False
+    installed_home = Path(os.environ.get("DEVFLOW_HOME") or (Path.home() / ".devflow"))
+    installed_source = installed_home / "source"
+    try:
+        if ROOT.resolve() == installed_source.resolve():
+            return Path.cwd().resolve().is_relative_to(ROOT.resolve())
+    except (OSError, ValueError):
+        pass
+    return True
+
+
+def print_root_help(parser) -> None:
+    """根帮助：一屏概览，只列顶层命令与全局选项；子命令下沉到 `<command> --help`。"""
+    c = _styler(_color_enabled())
+    in_repo = _is_dev_checkout()
+    print(f"{c('1', f'devflow-cli {current_version()}')} — 跨 Agent 工作台运维 CLI（Claude Code / Codex / Antigravity）")
+    print()
+    print(c("1", "用法"))
+    print("  devflow-cli <command> [subcommand] [options] [args]")
+    print()
+
+    domains = list(_iter_subparsers(parser))
+    core = []
+    tools = []
+    maintainer = []
+    for name, dom, help_text in domains:
+        group = getattr(dom, "help_group", "core")
+        if group == "maintainer":
+            if in_repo:
+                maintainer.append((name, dom, help_text))
+        elif group == "tools":
+            tools.append((name, dom, help_text))
+        else:
+            core.append((name, dom, help_text))
+
+    col_w = max(
+        max((len(name) for name, _, _ in (*core, *tools, *maintainer)), default=10),
+        len("-v, --version"),
+    ) + 3
+
+    print(c("1", "命令"))
+    for name, _, help_text in core:
+        print(f"  {c('1', name)}{' ' * (col_w - len(name))}{help_text}")
+
+    if maintainer:
+        print()
+        print(c("1", "仓库维护（仅源码仓库）"))
+        for name, _, help_text in maintainer:
+            print(f"  {c('1', name)}{' ' * (col_w - len(name))}{help_text}")
+
+    if tools:
+        print()
+        print(c("1", "辅助命令"))
+        for name, _, help_text in tools:
+            print(f"  {c('1', name)}{' ' * (col_w - len(name))}{help_text}")
+
+    print()
+    print(c("1", "全局选项"))
+    print(f"  {'-h, --help':<{col_w}}显示本帮助")
+    print(f"  {'-v, --version':<{col_w}}显示版本号")
+    print(f"  {'--no-color':<{col_w}}关闭彩色输出（也可设环境变量 NO_COLOR=1）")
+
+    print()
+    print(c("1", "进一步查看"))
+    print(f"  devflow-cli <command> --help               {c('2', '# 查看该命令下的全部子命令与示例')}")
+    print(f"  devflow-cli <command> <subcommand> --help  {c('2', '# 查看单条子命令的全部参数')}")
+    print(f"  devflow-cli guide                          {c('2', '# 按场景速查常用命令（“我想… → 跑这条”）')}")
+
+
+def print_domain_help(domain) -> None:
+    """域帮助：先列该域全部子命令，再给精选常用示例。"""
+    c = _styler(_color_enabled())
+    print(f"{c('1', domain.prog)} — {getattr(domain, 'summary', '')}")
+    if domain.description:
+        print(c("2", f"  {domain.description}"))
+    print()
+    print(c("1", "用法"))
+    print(f"  {domain.prog} <command> [options] [args]")
+    print(f"  {domain.prog} <command> --help    {c('2', '# 查看该子命令的全部参数与示例')}")
+    print()
+    print(c("1", "命令"))
+    _print_command_lines(_iter_subparsers(domain), c, indent="  ")
+
+    examples = list(getattr(domain, "domain_examples", ()))
+    if examples:
+        print()
+        print(c("1", "常用示例"))
+        cmd_w = max(_display_width(cmd) for cmd, _ in examples) + 3
+        for cmd, desc in examples:
+            print(f"  {_pad(cmd, cmd_w)}{c('2', '# ' + desc)}")
+
+    footer_note = getattr(domain, "domain_footer", "")
+    if footer_note:
+        print()
+        print(c("2", footer_note))
+
+
+def print_guide(parser, target_domain: str | None = None) -> None:
+    """`devflow-cli guide [domain]`：按场景速查常用命令。"""
+    c = _styler(_color_enabled())
+    domains = list(_iter_subparsers(parser))
+    if target_domain:
+        matched = [(n, d, h) for n, d, h in domains if n == target_domain]
+        if not matched:
+            known = ", ".join(n for n, d, _ in domains if getattr(d, "scenarios", None) or getattr(d, "maintainer_scenarios", None))
+            raise CliError(f"unknown guide topic: {target_domain!r}; available: {known}")
+        domains = matched
+
+    print(f"{c('1', 'devflow-cli 场景速查')}  {c('2', '（按使用场景找命令）')}")
+    print()
+    printed = False
+    for _, domain, _ in domains:
+        rows = list(getattr(domain, "scenarios", ()))
+        if rows:
+            title = f"{domain.prog.split()[-1]} — 我想…" if len(domains) > 1 else "我想…"
+            _print_scenarios(rows, c, title=title)
+            printed = True
+    maint_rows = [
+        row for _, domain, _ in domains for row in getattr(domain, "maintainer_scenarios", ())
+    ]
+    if maint_rows and (MARKETPLACE.is_file() or target_domain in ("repo", "skill")):
+        _print_scenarios(maint_rows, c, title="维护本仓库（在仓库根目录运行）")
+        printed = True
+    if not printed:
+        print("暂无该主题的场景速查；请运行 `devflow-cli --help` 查看全部命令。")
+
+
+class _DomainHelpAction(argparse.Action):
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print_domain_help(parser)
+        parser.exit()
+
+
+def _localize_help(parser) -> None:
+    """把 argparse 自带的英文分组标题和 -h 说明换成中文，递归处理所有子命令。"""
+    parser._positionals.title = "参数"
+    parser._optionals.title = "选项"
+    for action in parser._actions:
+        if "-h" in action.option_strings and action.help == "show this help message and exit":
+            action.help = "显示本命令的帮助"
+    for _, child, _ in _iter_subparsers(parser):
+        _localize_help(child)
+
+
+def _install_domain_help(parser) -> None:
+    for _, domain, domain_help in _iter_subparsers(parser):
+        if not list(_iter_subparsers(domain)):
+            continue
+        domain.summary = domain_help
+        domain.add_argument(
+            "-h", "--help", action=_DomainHelpAction,
+            help="显示该命令域下的全部子命令与示例",
+        )
+
+
+class _FullHelpAction(argparse.Action):
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print_root_help(parser)
+        parser.exit()
+
+
+# --------------------------------------------------------------------------
+# Shell completion generation
+# --------------------------------------------------------------------------
+
+def _extract_option_meta(parser) -> tuple[list[str], dict[str, list[str]], list[str]]:
+    """提取 parser 的所有选项名、带枚举值选项的 choices，以及位置参数 choices。"""
+    flags: list[str] = []
+    opt_choices: dict[str, list[str]] = {}
+    pos_choices: list[str] = []
+    for action in parser._actions:
+        if action.help is argparse.SUPPRESS:
+            continue
+        if action.option_strings:
+            for opt in action.option_strings:
+                if opt not in flags:
+                    flags.append(opt)
+                if action.choices:
+                    opt_choices[opt] = [str(v) for v in action.choices]
+        elif action.choices and not isinstance(action, argparse._SubParsersAction):
+            pos_choices.extend(str(v) for v in action.choices)
+    if "--no-color" not in flags:
+        flags.append("--no-color")
+    return sorted(set(flags)), opt_choices, pos_choices
+
+
+def _collect_completion_tree(parser) -> dict:
+    tree = {}
+    top_names = [name for name, _, _ in _iter_subparsers(parser)]
+    guide_topics = [
+        name for name, dom, _ in _iter_subparsers(parser)
+        if getattr(dom, "scenarios", None) or getattr(dom, "maintainer_scenarios", None)
+    ]
+    for name, dom, dom_help in _iter_subparsers(parser):
+        sub_entries = {}
+        for sub_name, sub_parser, sub_help in _iter_subparsers(dom):
+            if getattr(sub_parser, "hidden_in_help", False):
+                continue
+            s_flags, s_opt_choices, s_pos_choices = _extract_option_meta(sub_parser)
+            sub_entries[sub_name] = {
+                "help": sub_help,
+                "flags": s_flags,
+                "opt_choices": s_opt_choices,
+                "pos_choices": s_pos_choices,
+            }
+        d_flags, d_opt_choices, d_pos_choices = _extract_option_meta(dom)
+        if name == "guide":
+            d_pos_choices = guide_topics
+        elif name == "help":
+            d_pos_choices = top_names
+        tree[name] = {
+            "help": dom_help,
+            "subs": sub_entries,
+            "flags": d_flags,
+            "opt_choices": d_opt_choices,
+            "pos_choices": d_pos_choices,
+        }
+    return tree
+
+
+def _render_completion(shell: str, parser) -> str:
+    tree = _collect_completion_tree(parser)
+    top_cmds = " ".join(tree.keys())
+    if shell == "bash":
+        cases = []
+        for dom, info in tree.items():
+            subs = " ".join(info["subs"].keys())
+            if info["subs"]:
+                sub_cases = []
+                for s, si in info["subs"].items():
+                    prev_cases = "\n".join(
+                        f'                        {opt}) COMPREPLY=( $(compgen -W "{" ".join(vals)}" -- "$cur") ); return ;;'
+                        for opt, vals in sorted(si["opt_choices"].items())
+                    )
+                    words_pool = " ".join([*si["flags"], *si["pos_choices"]])
+                    if prev_cases:
+                        sub_cases.append(
+                            f'                {s})\n'
+                            f'                    case "$prev" in\n'
+                            f'{prev_cases}\n'
+                            f'                    esac\n'
+                            f'                    COMPREPLY=( $(compgen -W "{words_pool}" -- "$cur") )\n'
+                            f'                    return ;;'
+                        )
+                    else:
+                        sub_cases.append(
+                            f'                {s}) COMPREPLY=( $(compgen -W "{words_pool}" -- "$cur") ); return ;;'
+                        )
+                cases.append(
+                    f'        {dom})\n'
+                    f'            if [[ $cword -eq 2 ]]; then\n'
+                    f'                COMPREPLY=( $(compgen -W "{subs} --help --no-color" -- "$cur") )\n'
+                    f'                return\n'
+                    f'            fi\n'
+                    f'            case "${{words[2]}}" in\n'
+                    + "\n".join(sub_cases) + "\n"
+                    f'            esac\n'
+                    f'            ;;'
+                )
+            else:
+                prev_cases = "\n".join(
+                    f'                {opt}) COMPREPLY=( $(compgen -W "{" ".join(vals)}" -- "$cur") ); return ;;'
+                    for opt, vals in sorted(info["opt_choices"].items())
+                )
+                words_pool = " ".join([*info["pos_choices"], *info["flags"]])
+                block = f'        {dom})\n'
+                if prev_cases:
+                    block += f'            case "$prev" in\n{prev_cases}\n            esac\n'
+                block += f'            COMPREPLY=( $(compgen -W "{words_pool}" -- "$cur") )\n            return ;;\n'
+                cases.append(block.rstrip("\n"))
+        return (
+            "# bash completion for devflow-cli\n"
+            "_devflow_cli_completions() {\n"
+            '    local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}" cword="$COMP_CWORD"\n'
+            '    local -a words=("${COMP_WORDS[@]}")\n'
+            '    if [[ $cword -eq 1 ]]; then\n'
+            f'        COMPREPLY=( $(compgen -W "{top_cmds} --help --version --no-color" -- "$cur") )\n'
+            '        return\n'
+            '    fi\n'
+            '    case "${words[1]}" in\n'
+            + "\n".join(cases) + "\n"
+            "    esac\n"
+            "}\n"
+            "complete -F _devflow_cli_completions devflow-cli\n"
+        )
+    if shell == "zsh":
+        def _z(text: str) -> str:
+            return text.replace("'", "'\\''").replace(":", "\\:")
+
+        top_desc = "\n".join(f"        '{name}:{_z(info['help'])}'" for name, info in tree.items())
+        sub_blocks = []
+        for dom, info in tree.items():
+            if info["subs"]:
+                s_lines = "\n".join(
+                    f"                '{s}:{_z(si['help'])}'" for s, si in info["subs"].items()
+                )
+                flag_cases = []
+                for s, si in info["subs"].items():
+                    prev_cases = "\n".join(
+                        f"                            {opt}) compadd -- {' '.join(vals)}; return ;;"
+                        for opt, vals in sorted(si["opt_choices"].items())
+                    )
+                    pool = " ".join([*si["flags"], *si["pos_choices"]])
+                    if prev_cases:
+                        flag_cases.append(
+                            f"                    {s})\n"
+                            f"                        case $words[CURRENT-1] in\n"
+                            f"{prev_cases}\n"
+                            f"                        esac\n"
+                            f"                        compadd -- {pool}\n"
+                            f"                        ;;"
+                        )
+                    else:
+                        flag_cases.append(f"                    {s}) compadd -- {pool} ;;")
+                sub_blocks.append(
+                    f"        {dom})\n"
+                    f"            if (( CURRENT == 3 )); then\n"
+                    f"                local -a subcmds=(\n{s_lines}\n                )\n"
+                    f"                _describe 'subcommand' subcmds\n"
+                    f"            else\n"
+                    f"                case $words[3] in\n"
+                    + "\n".join(flag_cases) + "\n"
+                    f"                esac\n"
+                    f"            fi\n"
+                    f"            ;;"
+                )
+            else:
+                pool = " ".join([*info["pos_choices"], *info["flags"]])
+                sub_blocks.append(f"        {dom}) compadd -- {pool} ;;")
+        return (
+            "#compdef devflow-cli\n"
+            "_devflow_cli() {\n"
+            "    if (( CURRENT == 2 )); then\n"
+            "        local -a commands=(\n"
+            f"{top_desc}\n"
+            "        )\n"
+            "        _describe 'command' commands\n"
+            "        return\n"
+            "    fi\n"
+            "    case $words[2] in\n"
+            + "\n".join(sub_blocks) + "\n"
+            "    esac\n"
+            "}\n"
+            "if (( $+functions[compdef] )); then\n"
+            "    compdef _devflow_cli devflow-cli\n"
+            "fi\n"
+        )
+    # fish
+    lines = [
+        "# fish completion for devflow-cli",
+        "complete -c devflow-cli -f",
+        "complete -c devflow-cli -l no-color -d '关闭彩色输出'",
+    ]
+
+    def _fish_flag(cond: str, flag: str, vals: list[str] | None = None) -> str:
+        if flag.startswith("--"):
+            opt_part = f"-l '{flag[2:]}'"
+        else:
+            opt_part = f"-s '{flag[1:]}'"
+        if vals:
+            return f"complete -c devflow-cli -n '{cond}' {opt_part} -xa '{' '.join(vals)}'"
+        return f"complete -c devflow-cli -n '{cond}' {opt_part}"
+
+    for dom, info in tree.items():
+        desc = info["help"].replace("'", "\\'")
+        lines.append(f"complete -c devflow-cli -n '__fish_use_subcommand' -a '{dom}' -d '{desc}'")
+        for sub_name, si in info["subs"].items():
+            sdesc = si["help"].replace("'", "\\'")
+            lines.append(
+                f"complete -c devflow-cli -n '__fish_seen_subcommand_from {dom}; "
+                f"and not __fish_seen_subcommand_from {' '.join(info['subs'].keys())}' "
+                f"-a '{sub_name}' -d '{sdesc}'"
+            )
+            sub_cond = f"__fish_seen_subcommand_from {dom}; and __fish_seen_subcommand_from {sub_name}"
+            for flag in si["flags"]:
+                if flag == "--no-color":
+                    continue
+                lines.append(_fish_flag(sub_cond, flag, si["opt_choices"].get(flag)))
+        dom_cond = f"__fish_seen_subcommand_from {dom}"
+        if info["pos_choices"]:
+            lines.append(
+                f"complete -c devflow-cli -n '{dom_cond}' -a '{' '.join(info['pos_choices'])}'"
+            )
+        for flag in info["flags"]:
+            if flag == "--no-color":
+                continue
+            lines.append(_fish_flag(dom_cond, flag, info["opt_choices"].get(flag)))
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------
+# Skill / Repo / Auxiliary subparsers registration
+# --------------------------------------------------------------------------
+
+def _add_repo_authoring_commands(subparsers, *, hidden: bool = False) -> None:
+    validate = subparsers.add_parser(
+        "validate",
+        help="校验单个或全部 skill（--all 同时核对三端插件清单与版本）",
+        description=(
+            "校验 plugins/*/skills/ 下的 skill 目录：SKILL.md frontmatter、目录名一致、"
+            "相对引用、疑似私密内容和 Codex agent 清单。--all 还会核对三端插件清单与版本号一致。"
+        ),
+        formatter_class=HELP_FORMATTER,
+        epilog="""示例：
+  ./bin/devflow-cli repo validate --all
+  ./bin/devflow-cli repo validate polish""",
+    )
+    validate.hidden_in_help = hidden
+    validate.add_argument("skill_id", nargs="?", metavar="SKILL_ID", help="plugins/<plugin>/skills/ 下的 skill id")
+    validate.add_argument("--all", action="store_true", help="校验所有 skill 与三端插件清单")
+    validate.add_argument("--json", action="store_true", help="输出结构化 JSON 校验结果")
+    validate.set_defaults(func=command_skill_validate, repo_only=True)
+
+    new_cmd = subparsers.add_parser(
+        "new",
+        help="从模板新建一个 skill",
+        description="用 templates/ 下的模板创建 plugins/<plugin>/skills/<skill-id>/。",
+        formatter_class=HELP_FORMATTER,
+        epilog="""示例：
+  ./bin/devflow-cli repo new my-skill
+  ./bin/devflow-cli repo new --template review my-review""",
+    )
+    new_cmd.hidden_in_help = hidden
+    new_cmd.add_argument("skill_id", metavar="SKILL_ID", help="kebab-case 的 skill id")
+    new_cmd.add_argument("--plugin", default="devflow", help="目标插件，plugins/ 下的目录名（默认 devflow）")
+    new_cmd.add_argument("--template", default="generic", choices=["generic", "review"], help="模板：generic 或 review（默认 generic）")
+    new_cmd.add_argument("--force", action="store_true", help="目录已存在时覆盖")
+    new_cmd.set_defaults(func=command_skill_new, repo_only=True)
+
+    pack = subparsers.add_parser(
+        "pack",
+        help="把单个或多个 skill 打包到 dist/skills/",
+        description="把 skill 目录打成 .tar.gz 和 .zip，放到 dist/skills/，版本号取所属插件的清单。",
+        formatter_class=HELP_FORMATTER,
+        epilog="""示例：
+  ./bin/devflow-cli repo pack --all
+  ./bin/devflow-cli repo pack polish
+  ./bin/devflow-cli repo pack --dry-run plan-review,delegate""",
+    )
+    pack.hidden_in_help = hidden
+    pack.add_argument("skill_ids", nargs="?", metavar="SKILL_IDS", help="skill id，多个用逗号分隔")
+    pack.add_argument("--all", action="store_true", help="打包所有 skill")
+    pack.add_argument("--dry-run", action="store_true", help="只列出将生成的压缩包，不写文件")
+    pack.set_defaults(func=command_skill_pack, repo_only=True)
+
+
+def _register_skill(sub) -> None:
+    skill = sub.add_parser(
+        "skill",
+        help="查看与同步跨客户端个人 skill",
+        description="盘点 Claude Code / Codex / Antigravity 三端可见的个人 skill，并将 ~/.agents/skills 软链同步到 Claude Code。",
+        formatter_class=HELP_FORMATTER,
+        add_help=False,
+    )
+    skill.scenarios = [
+        ("查看本机三端可见的全部个人 skill 与同步状态", "skill list"),
+        ("同步 ~/.agents/skills 软链到 Claude Code", "skill sync"),
+    ]
+    skill.domain_examples = [
+        ("devflow-cli skill list", "查看 Claude / Codex / Antigravity 三端个人 skill 状态"),
+        ("devflow-cli skill list --json", "以 JSON 输出个人 skill 盘点结果"),
+        ("devflow-cli skill sync --dry-run", "预览将要建立或清理的软链"),
+        ("devflow-cli skill sync", "同步 ~/.agents/skills 到 ~/.claude/skills"),
+    ]
+    if _is_dev_checkout():
+        skill.domain_footer = "仓库内校验/新建/打包 skill 见 `devflow-cli repo --help`（保留 `skill validate/new/pack` 兼容）。"
+    skill_sub = skill.add_subparsers(dest="skill_command")
+
+    skill_list = skill_sub.add_parser(
+        "list",
+        help="盘点本机 Claude / Codex / Antigravity 可见的个人 skill",
+        description="扫描 ~/.agents/skills、~/.claude/skills 与 ~/.gemini/config/skills，显示每个 skill 在三端的可见状态、冲突和待同步项。",
+        formatter_class=HELP_FORMATTER,
+        epilog="""示例：
+  devflow-cli skill list
+  devflow-cli skill list --json""",
+    )
+    skill_list.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    skill_list.set_defaults(func=command_skill_list)
+
+    skill_sync = skill_sub.add_parser(
+        "sync",
+        help="同步 ~/.agents/skills 软链到 ~/.claude/skills",
+        description="为 ~/.agents/skills 下的有效 skill 创建软链，清理指向该目录的过期链接，保留同名的个人条目。",
+        formatter_class=HELP_FORMATTER,
+        epilog="""示例：
+  devflow-cli skill sync --dry-run
+  devflow-cli skill sync --dry-run --json
+  devflow-cli skill sync""",
+    )
+    skill_sync.add_argument("--dry-run", action="store_true", help="预览要创建和移除的软链")
+    skill_sync.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    skill_sync.set_defaults(func=command_skill_sync)
+
+    # 保留向后兼容的 skill validate / new / pack，不在普通用户 skill --help 中喧宾夺主
+    _add_repo_authoring_commands(skill_sub, hidden=True)
+
+
+def _register_repo(sub) -> None:
+    repo = sub.add_parser(
+        "repo",
+        help="校验、新建、打包本仓库里的 skill（维护者命令）",
+        description="在 devflow 源码仓库根目录执行：校验 skill 与三端插件清单、从模板新建 skill、或打包独立压缩包。",
+        formatter_class=HELP_FORMATTER,
+        add_help=False,
+    )
+    repo.help_group = "maintainer"
+    repo.maintainer_scenarios = [
+        ("提交 skill 前自检（push 前门禁）", "repo validate --all"),
+        ("新开一个 skill", "repo new <SKILL_ID>"),
+        ("把单个 skill 打包给不装 plugin 的人", "repo pack <SKILL_ID>"),
+    ]
+    repo.domain_examples = [
+        ("./bin/devflow-cli repo validate --all", "校验全部 skill 与三端插件清单一致性"),
+        ("./bin/devflow-cli repo new my-skill", "从模板创建新 skill"),
+        ("./bin/devflow-cli repo pack polish", "打包单个 skill 到 dist/skills/"),
+    ]
+    repo_sub = repo.add_subparsers(dest="repo_command")
+    _add_repo_authoring_commands(repo_sub, hidden=False)
+
+
+def _register_aux(sub, root_parser) -> None:
+    guide = sub.add_parser(
+        "guide",
+        help="按场景速查常用命令（“我想… → 跑这条”）",
+        description="按常见运维场景列出对应命令；可指定主题（如 session / plugin / skill / doctor / repo）。",
+        formatter_class=HELP_FORMATTER,
+        epilog="""示例：
+  devflow-cli guide
+  devflow-cli guide session""",
+    )
+    guide.help_group = "tools"
+    guide.add_argument("topic", nargs="?", metavar="COMMAND", help="只看某个命令域的场景速查，例如 session")
+    guide.set_defaults(func=lambda args: print_guide(root_parser, args.topic))
+
+    comp = sub.add_parser(
+        "completion",
+        help="生成 zsh / bash / fish 自动补全脚本",
+        description="输出 shell 自动补全脚本，可 eval 或写入对应补全目录。",
+        formatter_class=HELP_FORMATTER,
+        epilog="""示例：
+  eval "$(devflow-cli completion zsh)"
+  eval "$(devflow-cli completion bash)"
+  devflow-cli completion fish > ~/.config/fish/completions/devflow-cli.fish""",
+    )
+    comp.help_group = "tools"
+    comp.add_argument("shell", choices=("zsh", "bash", "fish"), help="目标 shell：zsh / bash / fish")
+    comp.set_defaults(func=lambda args: print(_render_completion(args.shell, root_parser), end=""))
+
+    help_cmd = sub.add_parser(
+        "help",
+        help="查看任意命令或子命令的帮助",
+        description="等同于在命令后加 --help。",
+        formatter_class=HELP_FORMATTER,
+    )
+    help_cmd.help_group = "tools"
+    help_cmd.add_argument("path", nargs="*", metavar="COMMAND", help="命令路径，例如 session 或 session list")
+
+    def _run_help(args) -> None:
+        if not args.path:
+            print_root_help(root_parser)
+            return
+        cur = root_parser
+        for part in args.path:
+            children = {name: child for name, child, _ in _iter_subparsers(cur)}
+            if part not in children:
+                known = ", ".join(children) or "(无子命令)"
+                raise CliError(f"unknown command {part!r}; available: {known}")
+            cur = children[part]
+        if list(_iter_subparsers(cur)):
+            print_domain_help(cur)
+        else:
+            cur.print_help()
+
+    help_cmd.set_defaults(func=_run_help)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = DevflowArgumentParser(
+        prog="devflow-cli",
+        description="跨 Agent 工作台运维 CLI（Claude Code / Codex / Antigravity）。",
+        add_help=False,
+        formatter_class=HELP_FORMATTER,
+    )
+    parser.add_argument(
+        "-h", "--help", action=_FullHelpAction,
+        help="显示本帮助",
+    )
+    parser.add_argument(
+        "-v", "--version", action="version", version=f"%(prog)s {current_version()}"
+    )
+    parser.add_argument(
+        "--no-color", action="store_true", help="关闭彩色输出"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    _ensure_lib_path()
+    from sessions.cli import register as register_session
+    register_session(sub, HELP_FORMATTER, CliError)
+
+    from plugin import register as register_plugin
+    register_plugin(sub, HELP_FORMATTER, CliError, ROOT)
+
+    _register_skill(sub)
+
+    from doctor import register as register_doctor
+    register_doctor(sub, HELP_FORMATTER, CliError, ROOT)
+
+    from selfupdate import register as register_update
+    register_update(sub, HELP_FORMATTER, CliError, ROOT)
+
+    _register_repo(sub)
+    _register_aux(sub, parser)
+
+    _install_domain_help(parser)
+    _localize_help(parser)
+    return parser
+
+
+def _strip_global_no_color(args_list: list[str]) -> tuple[list[str], bool]:
+    """在 `--` 之前识别全局 `--no-color`，允许放在子命令前后任意位置。"""
+    cleaned: list[str] = []
+    found = False
+    after_sep = False
+    for token in args_list:
+        if token == "--":
+            after_sep = True
+            cleaned.append(token)
+        elif not after_sep and token == "--no-color":
+            found = True
+        else:
+            cleaned.append(token)
+    return cleaned, found
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    prev_no_color = os.environ.get("NO_COLOR")
+    no_color_applied = False
+    try:
+        check_python_version()
+        raw_args = list(sys.argv[1:] if argv is None else argv)
+        args_list, no_color = _strip_global_no_color(raw_args)
+        if no_color:
+            os.environ["NO_COLOR"] = "1"
+            no_color_applied = True
+        parser = build_parser()
+        if not args_list:
+            print_root_help(parser)
+            return 0
+        args = parser.parse_args(args_list)
+        if not hasattr(args, "func"):
+            for name, domain, _ in _iter_subparsers(parser):
+                if name == args.command:
+                    print_domain_help(domain)
+                    return 0
+            print_root_help(parser)
+            return 0
+        if BUNDLED and args.command == "update":
+            raise CliError("single-file installation: rebuild devflow-cli on the development machine and transfer the executable")
+        if BUNDLED and getattr(args, "repo_only", False) and not MARKETPLACE.is_file():
+            raise CliError("run skill authoring commands from the root of a devflow source tree")
+        args.func(args)
+        sys.stdout.flush()
+    except CliError as exc:
+        eprint(f"error: {exc}")
+        return 1
+    except BrokenPipeError:
+        # 配合 head / grep 等管道提前关闭下游时静默退出，避免 Python 退出阶段打印 BrokenPipeError 栈
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
+        return 0
+    except KeyboardInterrupt:
+        eprint("aborted")
+        return 130
+    finally:
+        if no_color_applied:
+            if prev_no_color is None:
+                os.environ.pop("NO_COLOR", None)
+            else:
+                os.environ["NO_COLOR"] = prev_no_color
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

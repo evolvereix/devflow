@@ -1,0 +1,6 @@
+interface:
+  display_name: "Plan Review"
+  short_description: "对较大工程任务先调研，产出单一推荐方案供用户评审，不实施"
+  default_prompt: "使用 $plan-review 针对我给出的任务先调研再产出一份供评审的实施方案：单一推荐方案、权衡、影响范围、风险、验证方式，结尾列出最没把握的事和我可能遗漏的事，本阶段不实施。"
+policy:
+  allow_implicit_invocation: false

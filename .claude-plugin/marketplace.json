@@ -1,0 +1,14 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "evolvereix",
+  "owner": { "name": "evolvereix" },
+  "description": "个人研发工作流，适用于 Claude Code、Codex 和 Antigravity。",
+  "plugins": [
+    {
+      "name": "devflow",
+      "source": "./plugins/devflow",
+      "description": "研发工作流合集：方案评审、盲点自查、任务委派、中文写作润色与浏览器路由。",
+      "category": "development"
+    }
+  ]
+}

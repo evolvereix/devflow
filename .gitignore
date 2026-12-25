@@ -1,0 +1,14 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+dist/
+.env
+.env.*
+!.env.example
+**/settings.local.json
+*.local.toml
+.claude/settings.json
+.codex/config.toml
+.claude/settings.local.json
+*.log
+**/evals/results/

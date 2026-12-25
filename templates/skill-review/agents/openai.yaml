@@ -1,0 +1,6 @@
+interface:
+  display_name: "$skill_name"
+  short_description: "审查代码变更的正确性和兼容性，按严重程度列出风险与验证缺口"
+  default_prompt: "用 $$$skill_id 审查我提供的变更，按严重程度列出问题、证据和建议，不修改文件。"
+policy:
+  allow_implicit_invocation: false

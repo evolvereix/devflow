@@ -1,0 +1,6 @@
+interface:
+  display_name: "Blindspot"
+  short_description: "报告眼下最没把握的事和用户可能遗漏的事"
+  default_prompt: "使用 $blindspot 基于当前对话报告你眼下最没把握的事，以及我最可能遗漏或默认假设了什么。"
+policy:
+  allow_implicit_invocation: false
